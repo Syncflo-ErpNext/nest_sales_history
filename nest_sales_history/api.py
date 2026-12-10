@@ -19,6 +19,12 @@ from frappe.utils import flt
 # A sale with items from more than one entity posts in full to this Sage company
 # (agreed on site 14 Oct 2026). Mirrors post-taxinvoice-to-sage on the Ardmore site.
 MULTI_ENTITY_COMPANY = "Home"
+# Ardmore's training company never posts to Sage; its rows stay under its own name.
+TRAINING_COMPANY = "Ardmore Ceramics TEST"
+# the Category on a till's Sales Other line (no item code)
+SALES_OTHER_CATEGORY = "Sales Other"
+# an item still on the top Item Group has no category yet
+NO_CATEGORY = "No category"
 
 
 def on_invoice_submit(doc, method=None):
@@ -36,21 +42,28 @@ def remove_lines(invoice_name):
 def write_lines(doc):
 	"""Replace the invoice's rows in Sales History. Safe to run again."""
 	remove_lines(doc.name)
-	company = _sage_company(doc)
+	company, split = _sage_route(doc)
 	store = doc.get("pos_profile") or doc.get("set_warehouse") or ""
 	cust_cat = _customer_category(doc.customer, doc.get("customer_name"))
 	net_total = flt(doc.net_total)
 	ratio = (flt(doc.grand_total) / net_total) if net_total else 1.0
 	kind = "Credit Note" if doc.get("is_return") else "Invoice"
 	for it in doc.items:
-		attrs = _item_attrs(it.item_code, it.item_name)
+		if it.item_code:
+			attrs = _item_attrs(it.item_code, it.item_name)
+			line_company = (split and attrs["item_entity"]) or company
+		else:
+			# a till's Sales Other line (Ardmore ticket 0129): posts on the till's company; Made by says who made it
+			line_company = company
+			attrs = dict.fromkeys(("item_name", "collection", "design", "colour", "size", "base_cloth"), "")
+			attrs.update(item_entity=it.get("custom_made_by") or company, item_category=SALES_OTHER_CATEGORY)
 		excl = flt(it.base_net_amount if it.get("base_net_amount") is not None else it.net_amount)
 		incl = round(excl * ratio, 2)
 		cost = _line_cost(it)
 		frappe.get_doc(
 			{
 				"doctype": "Sales History",
-				"company": company,
+				"company": line_company,
 				"store": store,
 				"posting_date": doc.posting_date,
 				"invoice_no": doc.name,
@@ -79,23 +92,43 @@ def write_lines(doc):
 		).insert(ignore_permissions=True)
 
 
-def _sage_company(doc):
-	"""Where the sale posts in Sage: the one entity its items belong to, else Home."""
+def _sage_route(doc):
+	"""(company, split): the Sage company whose books hold the sale, as Ardmore's post-taxinvoice-to-sage
+	routes it (Russell + Jon, 22 Oct 2026). split = each item posts to its own company (online split,
+	20 Nov 2026). A credit note follows the sale it reverses, as post-customerreturn-to-sage does."""
+	src = doc
+	if doc.get("is_return") and doc.get("return_against"):
+		src = frappe.get_doc("Sales Invoice", doc.return_against)
+	if src.company == TRAINING_COMPANY:
+		return src.company, False
+	# once posted, Sage's own record of the companies wins; before that, the till's setting decides
+	if src.get("custom_sage_order_id"):
+		split = bool(src.get("custom_sage_companies"))
+	else:
+		split = bool(src.get("is_pos") and src.get("pos_profile")
+			and frappe.db.get_value("POS Profile", src.pos_profile, "custom_split_by_item_company"))
 	entities = []
-	for it in doc.items:
-		e = frappe.db.get_value("Item", it.item_code, "custom_category")
+	for it in src.items:
+		e = frappe.db.get_value("Item", it.item_code, "custom_category") if it.item_code else None
 		if e and e not in entities:
 			entities.append(e)
+	if src.get("is_pos"):
+		# a till sale: the till's own Sage company (POS Profile, else its warehouse)
+		till = src.get("pos_profile") and frappe.db.get_value("POS Profile", src.pos_profile, "custom_sage_entity")
+		till = till or (src.get("set_warehouse") and frappe.db.get_value("Warehouse", src.set_warehouse, "custom_sage_entity"))
+		if till:
+			return till, split
+	else:
+		# an Account Sale: the company where the customer holds its Sage account
+		mapped = frappe.get_all("Sage Customer Selection", filters={"customer": src.customer}, pluck="company")
+		if len(mapped) == 1:
+			return mapped[0], False
+		if mapped:
+			return (entities[0] if len(entities) == 1 and entities[0] in mapped else sorted(mapped)[0]), False
+	# Sage could not have taken it as set up today: the old rule (the items' one entity, else Home)
 	if len(entities) == 1:
-		return entities[0]
-	if len(entities) > 1:
-		return MULTI_ENTITY_COMPANY
-	# no item to go by (a till's Sales Other line, Ardmore ticket 0129): the till's own Sage entity
-	if doc.get("pos_profile"):
-		till_entity = frappe.db.get_value("POS Profile", doc.pos_profile, "custom_sage_entity")
-		if till_entity:
-			return till_entity
-	return doc.company
+		return entities[0], split
+	return (MULTI_ENTITY_COMPANY if entities else src.company), split
 
 
 def _item_attrs(item_code, item_name=None):
@@ -110,23 +143,25 @@ def _item_attrs(item_code, item_name=None):
 	i = frappe.db.get_value(
 		"Item",
 		item_code,
-		["item_name", "custom_category", "custom_type", "item_group", "custom_collection", "custom_design", "custom_colour", "custom_size", "custom_base_cloth"],
+		["item_name", "custom_category", "item_group", "custom_collection", "custom_design", "custom_colour", "custom_size", "custom_base_cloth"],
 		as_dict=True,
 	) or {}
-	category = i.get("custom_type") or ""
-	if not category or category == "All Item Groups":
-		category = i.get("item_group") or ""
-	if category == "All Item Groups":
-		category = ""
+	# Category = the item's Item Group, which is its Sage category (Russell, 10 Dec 2026). Type is not used:
+	# it holds the first value on its list for most items.
+	category = i.get("item_group") or ""
+	if category in ("", "All Item Groups"):
+		category = NO_CATEGORY
+	entity = i.get("custom_category") or ""
 	return {
 		"item_name": i.get("item_name") or item_name or "",
-		"item_entity": i.get("custom_category") or "",
+		"item_entity": entity,
 		"item_category": category,
 		"collection": i.get("custom_collection") or "",
 		"design": i.get("custom_design") or "",
 		"colour": i.get("custom_colour") or "",
 		"size": i.get("custom_size") or "",
-		"base_cloth": i.get("custom_base_cloth") or "",
+		# Base Cloth is for fabric; a ceramic piece has none
+		"base_cloth": "" if entity == "Ceramics" else (i.get("custom_base_cloth") or ""),
 	}
 
 
@@ -141,7 +176,7 @@ def _customer_category(customer, customer_name=None):
 
 def _line_cost(it):
 	rate = flt(it.get("incoming_rate"))
-	if not rate:
+	if not rate and it.item_code:
 		rate = flt(frappe.db.get_value("Item", it.item_code, "valuation_rate"))
 	return round(rate * flt(it.qty), 2)
 
