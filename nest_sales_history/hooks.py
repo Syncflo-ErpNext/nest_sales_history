@@ -1,18 +1,17 @@
 app_name        = "nest_sales_history"
 app_title       = "Nest Sales History"
 app_publisher   = "NestERP / Syncflo"
-app_description = "One flat sales-history table for reporting, kept live from ERPNext invoices and loaded once from the previous system."
+app_description = "Ardmore: one flat sales-history table for reporting, pulled from the three Sage entities every night so it matches Sage to the cent."
 app_email       = "ops@syncflo.co.za"
 app_license     = "Proprietary"
 app_icon        = "octicon octicon-graph"
 
 required_apps = ["erpnext"]
 
-# Every submitted invoice or credit note writes its lines into Sales History; a
-# cancel takes them out again. Reports read Sales History only.
-doc_events = {
-	"Sales Invoice": {
-		"on_submit": "nest_sales_history.api.on_invoice_submit",
-		"on_cancel": "nest_sales_history.api.on_invoice_cancel",
+# Every row comes from Sage (no invoice hooks): at 02:00 the site pulls what was captured
+# in Sage the day before, checks it, and on the 1st checks the whole of last month.
+scheduler_events = {
+	"cron": {
+		"0 2 * * *": ["nest_sales_history.api.nightly"],
 	},
 }

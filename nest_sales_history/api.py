@@ -1,158 +1,467 @@
-"""Sales History: one flat row per invoice line, for reporting.
+"""Sales History for Ardmore: one flat row per Sage sales line, for reporting.
 
-Live rows: every submitted Sales Invoice (sale or credit note) writes its lines in
-here on submit and removes them on cancel. History rows: loaded once from the
-previous system through Data Import. Reports (Frappe Insights) read this table only.
+Ardmore only: three Sage entities (Home, Ceramics, Fashion), reached through Pharoh with
+each entity's Company Sage Integration. Sage is the golden source. Every row comes from
+Sage and sits under the entity the document is booked in, so any period's total per entity
+matches Sage to the cent: invoices less credit notes, excluding VAT. Customer adjustments
+are held too, marked as not counting as sales. How sales are captured and posted to Sage
+is not this app's business.
 
-Each row carries the item's and customer's reporting attributes AS STORED AT THE
-TIME, so a sold-out piece or a customer that no longer exists in ERPNext still
-reports correctly. Report Item and Report Customer hold those attributes; an item or
-customer missing from them falls back to the ERPNext Item / Customer record.
+- load_sage(from_date, to_date): the one-off load (or a repair), by document date, month
+  by month, each month checked against Sage.
+- nightly (02:00): Sage stock, then every document captured in Sage since the last good
+  night (Sage's created date) and the night's check. On the 1st also the month-end stock
+  and a full check of last month, which pulls any document that differs again.
+- Every night each row is filled from the ERPNext item (category, collection, makers...),
+  Sage Stock (Sage category, stock on hand) and the customer list (shop, inter-company),
+  so an edit to an item or customer reaches all of history.
+Results land on the Sales History Check list; System Managers get an email when one is
+not OK.
 """
 
 import html
+import time
 
 import frappe
-from frappe.integrations.utils import make_post_request
-from frappe.utils import flt
+import requests
+from frappe.utils import add_days, flt, get_first_day, get_last_day, getdate, now, today
 
-# A sale with items from more than one entity posts in full to this Sage company
-# (agreed on site 14 Oct 2026). Mirrors post-taxinvoice-to-sage on the Ardmore site.
-MULTI_ENTITY_COMPANY = "Home"
+PHAROH = "https://pharoh.co.za/api/"
+SAGE_COMPANIES = ("Home", "Ceramics", "Fashion")
+SAGE_SOURCE = "Sage"
+# Pharoh's documentType -> Sales History's Type.
+DOC_TYPES = {"Invoice": "Invoice", "CreditNote": "Credit Note", "Adjustment": "Adjustment"}
+JOB_ID = "nest_sales_history_sage"  # one Sage job at a time
 
-
-def on_invoice_submit(doc, method=None):
-	write_lines(doc)
-
-
-def on_invoice_cancel(doc, method=None):
-	remove_lines(doc.name)
-
-
-def remove_lines(invoice_name):
-	frappe.db.delete("Sales History", {"sales_invoice": invoice_name})
-
-
-def write_lines(doc):
-	"""Replace the invoice's rows in Sales History. Safe to run again."""
-	remove_lines(doc.name)
-	company = _sage_company(doc)
-	store = doc.get("pos_profile") or doc.get("set_warehouse") or ""
-	cust_cat = _customer_category(doc.customer, doc.get("customer_name"))
-	net_total = flt(doc.net_total)
-	ratio = (flt(doc.grand_total) / net_total) if net_total else 1.0
-	kind = "Credit Note" if doc.get("is_return") else "Invoice"
-	for it in doc.items:
-		attrs = _item_attrs(it.item_code, it.item_name)
-		excl = flt(it.base_net_amount if it.get("base_net_amount") is not None else it.net_amount)
-		incl = round(excl * ratio, 2)
-		cost = _line_cost(it)
-		frappe.get_doc(
-			{
-				"doctype": "Sales History",
-				"company": company,
-				"store": store,
-				"posting_date": doc.posting_date,
-				"invoice_no": doc.name,
-				"invoice_type": kind,
-				"customer": doc.get("customer_name") or doc.customer,
-				"customer_category": cust_cat,
-				"sales_person": doc.get("custom_sales_person") or doc.get("custom_sales_representative") or "",
-				"source": "ERPNext",
-				"item_code": it.item_code,
-				"item_name": attrs["item_name"] or it.item_name,
-				"item_entity": attrs["item_entity"],
-				"item_category": attrs["item_category"],
-				"collection": attrs["collection"],
-				"design": attrs["design"],
-				"colour": attrs["colour"],
-				"size": attrs["size"],
-				"base_cloth": attrs["base_cloth"],
-				"qty": flt(it.qty),
-				"amount_excl": excl,
-				"vat": round(incl - excl, 2),
-				"amount_incl": incl,
-				"cost": cost,
-				"sales_invoice": doc.name,
-				"sales_invoice_item": it.name,
-			}
-		).insert(ignore_permissions=True)
+STD_FIELDS = ["name", "owner", "creation", "modified", "modified_by", "docstatus", "idx"]
+ROW_FIELDS = ["company", "store", "posting_date", "invoice_no", "invoice_type", "line_type", "counts_as_sale",
+	"customer", "customer_category", "sales_person", "reference", "sage_created", "doc_status", "source",
+	"sage_item_id", "item_code", "item_name", "unit", "qty", "unit_price_excl", "line_discount", "line_discount_pct",
+	"amount_excl", "vat_percent", "tax_type_id", "vat", "amount_incl", "cost", "comments", "message",
+	"delivery_address", "analysis_category_1", "analysis_category_2", "analysis_category_3",
+	"customer_text_1", "customer_text_2", "customer_text_3", "customer_date_1", "customer_date_2",
+	"customer_date_3", "sage_doc_id", "sage_line_id", "sales_invoice"]
+_NUMBERS = {"counts_as_sale", "qty", "unit_price_excl", "line_discount", "line_discount_pct", "amount_excl",
+	"vat_percent", "vat", "amount_incl", "cost"}
+_DATES = {"posting_date", "sage_created", "customer_date_1", "customer_date_2", "customer_date_3"}
+BLANK_ROW = {f: 0 if f in _NUMBERS else None if f in _DATES else "" for f in ROW_FIELDS}
 
 
-def _sage_company(doc):
-	"""Where the sale posts in Sage: the one entity its items belong to, else Home."""
-	entities = []
-	for it in doc.items:
-		e = frappe.db.get_value("Item", it.item_code, "custom_category")
-		if e and e not in entities:
-			entities.append(e)
-	if len(entities) == 1:
-		return entities[0]
-	if len(entities) > 1:
-		return MULTI_ENTITY_COMPANY
-	return doc.company
-
-
-def _item_attrs(item_code, item_name=None):
-	r = frappe.db.get_value(
-		"Report Item",
-		item_code,
-		["item_name", "item_entity", "item_category", "collection", "design", "colour", "size", "base_cloth"],
-		as_dict=True,
-	)
-	if r:
-		return r
-	i = frappe.db.get_value(
-		"Item",
-		item_code,
-		["item_name", "custom_category", "custom_type", "item_group", "custom_collection", "custom_design", "custom_colour", "custom_size", "custom_base_cloth"],
-		as_dict=True,
-	) or {}
-	category = i.get("custom_type") or ""
-	if not category or category == "All Item Groups":
-		category = i.get("item_group") or ""
-	if category == "All Item Groups":
-		category = ""
-	return {
-		"item_name": i.get("item_name") or item_name or "",
-		"item_entity": i.get("custom_category") or "",
-		"item_category": category,
-		"collection": i.get("custom_collection") or "",
-		"design": i.get("custom_design") or "",
-		"colour": i.get("custom_colour") or "",
-		"size": i.get("custom_size") or "",
-		"base_cloth": i.get("custom_base_cloth") or "",
-	}
-
-
-def _customer_category(customer, customer_name=None):
-	for key in (customer_name, customer):
-		if key:
-			cat = frappe.db.get_value("Report Customer", key, "customer_category")
-			if cat:
-				return cat
-	return frappe.db.get_value("Customer", customer, "customer_group") or ""
-
-
-def _line_cost(it):
-	rate = flt(it.get("incoming_rate"))
-	if not rate:
-		rate = flt(frappe.db.get_value("Item", it.item_code, "valuation_rate"))
-	return round(rate * flt(it.qty), 2)
+# ---- the one-off load and the nightly run ---------------------------------------------------
 
 
 @frappe.whitelist()
-def rebuild(from_date=None):
-	"""Regenerate the ERPNext rows from every submitted invoice (optionally from a date).
-	History rows from other sources are left alone."""
+def load_sage(from_date="2025-10-01", to_date=None, company=None):
+	"""Every Sage document dated from_date..to_date (default today), replacing what the table
+	held for those months. Runs in the background; each month's check lands on the list."""
 	frappe.only_for("System Manager")
-	filters = {"docstatus": 1}
-	if from_date:
-		filters["posting_date"] = [">=", from_date]
-	names = frappe.get_all("Sales Invoice", filters=filters, pluck="name", order_by="posting_date asc")
-	for name in names:
-		write_lines(frappe.get_doc("Sales Invoice", name))
-	return {"invoices": len(names)}
+	companies = [company] if company else list(SAGE_COMPANIES)
+	if any(c not in SAGE_COMPANIES for c in companies):
+		frappe.throw(f"Company must be one of {', '.join(SAGE_COMPANIES)}.")
+	start, end = getdate(from_date), getdate(to_date or today())
+	if end < start:
+		frappe.throw("The end date is before the start date.")
+	job = _enqueue("_load_job", start=str(start), end=str(end), companies=companies)
+	return {"queued": bool(job), "note": "" if job else "A Sage pull is already running; try again when it ends."}
+
+
+def nightly():
+	"""Scheduler, 02:00."""
+	_enqueue("_nightly_job")
+
+
+def _enqueue(method, **kwargs):
+	return frappe.enqueue(f"nest_sales_history.api.{method}", queue="long", timeout=4 * 3600,
+		job_id=JOB_ID, deduplicate=True, **kwargs)
+
+
+def _load_job(start, end, companies):
+	tills, checks = _till_links(), []
+	for company in companies:
+		try:
+			apikey, creds = _creds(company)
+		except Exception as e:
+			checks.append(_record("Load", company, start, end, error=e))
+			continue
+		_refresh_stock(company, apikey, creds, since="2000-01-01")
+		sel_map = _sel_map(company)
+		month = getdate(start)
+		while month <= getdate(end):
+			month_end = min(get_last_day(month), getdate(end))
+			try:
+				_, result = _pull_dated(company, "Load", month, month_end, apikey, creds, sel_map, tills)
+				checks.append(_record("Load", company, month, month_end, result))
+			except Exception as e:
+				frappe.db.rollback()
+				checks.append(_record("Load", company, month, month_end, error=e))
+			month = getdate(add_days(month_end, 1))
+	_stamp()
+	_email(checks)
+
+
+def _nightly_job():
+	yesterday = getdate(add_days(today(), -1))
+	tills, checks = _till_links(), []
+	for company in SAGE_COMPANIES:
+		# From the day after the last night that pulled, so a failed night is caught up.
+		last = frappe.db.get_value("Sales History Check",
+			{"kind": "Nightly", "company": company, "status": ["in", ["OK", "Out"]]},
+			"period_to", order_by="period_to desc")
+		start = max(getdate(add_days(last, 1)), getdate(add_days(yesterday, -31))) if last else yesterday
+		if start > yesterday:
+			continue
+		try:
+			apikey, creds = _creds(company)
+			_refresh_stock(company, apikey, creds, since=add_days(start, -1))
+			result = _pull_created(company, start, yesterday, apikey, creds, _sel_map(company), tills)
+			checks.append(_record("Nightly", company, start, yesterday, result))
+		except Exception as e:
+			frappe.db.rollback()
+			checks.append(_record("Nightly", company, start, yesterday, error=e))
+
+	if getdate(today()).day == 1:
+		month_end = yesterday
+		month = get_first_day(month_end)
+		_month_end_stock(month_end)
+		for company in SAGE_COMPANIES:
+			try:
+				apikey, creds = _creds(company)
+				before, after = _pull_dated(company, "Monthly", month, month_end, apikey, creds, _sel_map(company), tills)
+				checks.append(_record("Monthly", company, month, month_end, after, before))
+			except Exception as e:
+				frappe.db.rollback()
+				checks.append(_record("Monthly", company, month, month_end, error=e))
+	_stamp()
+	_email(checks)
+
+
+# ---- pulling from Sage through Pharoh --------------------------------------------------------
+#
+# POST {PHAROH}TaxInvoice/get-sales-history-for-erpnext
+#      ?apikey=..&documentType=Invoice|CreditNote|Adjustment&skipQty=0
+#      &fromDate=..&toDate=..   (document date)   or   &createdFrom=..&createdTo=..   (captured date)
+# body: the Sage login; reply: {totalResults, returnedResults, items: [document with lines]}.
+# Amounts come as Sage holds them: positive on invoices and credit notes, so credit notes
+# are signed negative here; an adjustment keeps Sage's sign.
+
+
+def _pull_dated(company, kind, start, end, apikey, creds, sel_map, tills):
+	"""Every document dated start..end, all three types. A Load replaces the period; a Monthly
+	check replaces it only when it differs from Sage. Returns (before, after) checks."""
+	window = [str(start), str(end)]
+	docs = {t: _fetch(apikey, creds, t, fromDate=window[0], toDate=window[1]) for t in DOC_TYPES}
+	before = _compare(company, docs, window) if kind == "Monthly" else None
+	if not before or before.differ:
+		for t, ds in docs.items():
+			_replace(company, t, ds, sel_map, tills, window)
+		frappe.db.commit()
+	return before, _compare(company, docs, window)
+
+
+def _pull_created(company, start, end, apikey, creds, sel_map, tills):
+	"""Invoices and credit notes captured in Sage start..end. Adjustments have no captured
+	date in Sage, so they come by their own date; the monthly check catches late ones."""
+	s, e = str(start), str(end)
+	docs = {t: _fetch(apikey, creds, t, createdFrom=s, createdTo=e) for t in ("Invoice", "CreditNote")}
+	docs["Adjustment"] = _fetch(apikey, creds, "Adjustment", fromDate=s, toDate=e)
+	for t, ds in docs.items():
+		_replace(company, t, ds, sel_map, tills)
+	frappe.db.commit()
+	return _compare(company, docs)
+
+
+def _fetch(apikey, creds, doc_type, **window):
+	docs = _pages("TaxInvoice/get-sales-history-for-erpnext", dict(apikey=apikey, documentType=doc_type, **window), creds)
+	return [d for d in docs if _s(d.get("status")).lower() != "draft"]
+
+
+def _pages(path, params, creds):
+	"""Every item of a paged Pharoh reply."""
+	skip = 0
+	while True:
+		resp = _post(path, dict(params, skipQty=skip), creds)
+		page = resp.get("items") or []
+		total = int(resp.get("totalResults") or 0)
+		if not page and skip < total:
+			raise Exception(f"Pharoh {path} sent an empty page at {skip} of {total}.")
+		yield from page
+		skip += int(resp.get("returnedResults") or len(page))
+		if not page or skip >= total:
+			return
+
+
+def _post(path, params, creds):
+	"""One Pharoh call. Pharoh answers 503 + Retry-After (seconds) while Sage's 100-a-minute
+	limit is used up; a long Retry-After means Sage has blocked the IP, so stop."""
+	for attempt in range(4):
+		try:
+			r = requests.post(PHAROH + path, params=params, json=creds, timeout=600)
+		except requests.RequestException as e:
+			# The URL carries the API key, so the error names only the call.
+			raise Exception(f"Pharoh {path} could not be reached ({type(e).__name__}).") from None
+		retry_after = r.headers.get("Retry-After", "")
+		wait = int(retry_after) if retry_after.isdigit() else 60
+		if r.status_code in (429, 503) and attempt < 3 and wait <= 300:
+			time.sleep(wait)
+			continue
+		if not r.ok:
+			raise Exception(f"Pharoh {path} replied {r.status_code}: {r.text[:300]}")
+		return r.json()
+
+
+def _creds(company):
+	sage = frappe.get_doc("Company Sage Integration", company)
+	return sage.get_password("api_key"), {"loginName": sage.username, "loginPwd": sage.get_password("password"),
+		"useOAuth": False, "sessionToken": None, "provider": None}
+
+
+def _sel_map(company):
+	"""Sage item id -> ERPNext item, as ERPNext linked them for this entity."""
+	return {_id(d.selection_id): d.item_code for d in frappe.get_all("Sage Item Selection",
+		filters={"company": company}, fields=["selection_id", "item_code"]) if _id(d.selection_id)}
+
+
+def _till_links():
+	"""Sage document -> the ERPNext sale it was posted from. Posting puts the ERPNext invoice
+	name in the Sage Reference and keeps the Sage number on the invoice (one per entity on a
+	split sale, in the same order as its companies). Keys: invoice name, (company, number),
+	and (None, number) where the entity isn't recorded."""
+	links = {}
+	for si in frappe.get_all("Sales Invoice", filters={"docstatus": 1},
+			fields=["name", "pos_profile", "custom_sage_document_number", "custom_sage_companies"]):
+		links[si.name] = si
+		nums = [p.strip() for p in (si.custom_sage_document_number or "").split(",") if p.strip()]
+		cos = [p.strip() for p in (si.custom_sage_companies or "").split(",") if p.strip()]
+		for i, n in enumerate(nums):
+			links[(cos[i] if len(cos) == len(nums) else None, n)] = si
+	return links
+
+
+# ---- rows --------------------------------------------------------------------------------------
+
+
+def _doc_rows(company, doc_type, doc, sel_map, tills):
+	"""One row per Sage line, plus a line for any gap between the lines and the document's
+	totals (invoice-wide discount, rounding), so the rows add up to the document exactly."""
+	kind = DOC_TYPES[doc_type]
+	sign = -1 if kind == "Credit Note" else 1
+	number, ref = _s(doc.get("documentNumber")), _s(doc.get("reference"))
+	till = tills.get(ref) or tills.get((company, number)) or tills.get((None, number))
+	head = dict(BLANK_ROW,
+		company=company, store=(till.pos_profile or "") if till else "", posting_date=_date(doc.get("date")),
+		invoice_no=number, invoice_type=kind, counts_as_sale=0 if kind == "Adjustment" else 1,
+		customer=_s(doc.get("customerName")), customer_category=_s(doc.get("customerCategory")),
+		sales_person=_s(doc.get("salesRep")), reference=ref, sage_created=_date(doc.get("created")),
+		doc_status=_s(doc.get("status")), source=SAGE_SOURCE, message=_s(doc.get("message")),
+		delivery_address=_s(doc.get("deliveryAddress")),
+		customer_text_1=_s(doc.get("customerTextField1")), customer_text_2=_s(doc.get("customerTextField2")),
+		customer_text_3=_s(doc.get("customerTextField3")), customer_date_1=_date(doc.get("customerDateField1")),
+		customer_date_2=_date(doc.get("customerDateField2")), customer_date_3=_date(doc.get("customerDateField3")),
+		sage_doc_id=_id(doc.get("sageId")), sales_invoice=till.name if till else "")
+
+	lines = doc.get("lines") or []
+	rows = []
+	for ln in lines:
+		item_line = int(ln.get("lineType") or 0) == 0
+		sid = _id(ln.get("selectionId")) if item_line else ""
+		qty = flt(ln.get("quantity"))
+		rows.append(dict(head,
+			line_type="Item" if item_line else "Account", sage_item_id=sid,
+			item_code=sel_map.get(sid) or _s(ln.get("itemCode")),
+			item_name=html.unescape(_s(ln.get("description")))[:140], unit=_s(ln.get("unit")),
+			qty=sign * qty, unit_price_excl=flt(ln.get("unitPriceExclusive")),
+			line_discount=sign * flt(ln.get("discount")), line_discount_pct=flt(ln.get("discountPercentage")),
+			amount_excl=sign * flt(ln.get("exclusive")), vat_percent=flt(ln.get("taxPercentage")),
+			tax_type_id=_id(ln.get("taxTypeId")), vat=sign * flt(ln.get("tax")),
+			amount_incl=sign * flt(ln.get("total")), cost=round(sign * qty * flt(ln.get("unitCost")), 2),
+			comments=_s(ln.get("comments")), analysis_category_1=_s(ln.get("analysisCategory1")),
+			analysis_category_2=_s(ln.get("analysisCategory2")), analysis_category_3=_s(ln.get("analysisCategory3")),
+			sage_line_id=_id(ln.get("id"))))
+
+	gap_excl = round(flt(doc.get("exclusive")) - sum(flt(ln.get("exclusive")) for ln in lines), 2)
+	gap_vat = round(flt(doc.get("tax")) - sum(flt(ln.get("tax")) for ln in lines), 2)
+	gap_incl = round(flt(doc.get("total")) - sum(flt(ln.get("total")) for ln in lines) - gap_excl - gap_vat, 2)
+	if gap_excl or gap_vat:
+		discount = bool(flt(doc.get("discount")))
+		rows.append(dict(head, line_type="Invoice Discount" if discount else "Rounding",
+			item_name="Invoice discount" if discount else "Rounding", line_discount_pct=flt(doc.get("discountPercentage")),
+			amount_excl=sign * gap_excl, vat=sign * gap_vat, amount_incl=sign * round(gap_excl + gap_vat, 2),
+			sage_line_id="discount"))
+	if gap_incl:
+		rows.append(dict(head, line_type="Rounding", item_name="Rounding", amount_incl=sign * gap_incl,
+			sage_line_id="rounding"))
+	return rows
+
+
+def _replace(company, doc_type, docs, sel_map, tills, window=None):
+	"""Swap the rows of these documents (and, given a date window, of every document dated in
+	it) for fresh ones. The caller commits once every type is in, so a failure leaves the
+	period as it was."""
+	filters = {"source": SAGE_SOURCE, "company": company, "invoice_type": DOC_TYPES[doc_type]}
+	if window:
+		frappe.db.delete("Sales History", dict(filters, posting_date=["between", window]))
+	ids = [_id(d.get("sageId")) for d in docs]
+	for i in range(0, len(ids), 500):
+		frappe.db.delete("Sales History", dict(filters, sage_doc_id=["in", ids[i:i + 500]]))
+	stamp, user = now(), frappe.session.user
+	values = [[frappe.generate_hash(length=12), user, stamp, stamp, user, 0, 0] + [r[f] for f in ROW_FIELDS]
+		for d in docs for r in _doc_rows(company, doc_type, d, sel_map, tills)]
+	if values:
+		frappe.db.bulk_insert("Sales History", fields=STD_FIELDS + ROW_FIELDS, values=values, chunk_size=2000)
+
+
+# ---- checks ------------------------------------------------------------------------------------
+
+
+def _compare(company, docs_by_type, window=None):
+	"""Each Sage document's excl-VAT total against the rows held for it. With a date window,
+	every row dated in it counts, so a row Sage no longer has shows as a difference."""
+	sage, numbers = {}, {}
+	for doc_type, docs in docs_by_type.items():
+		kind = DOC_TYPES[doc_type]
+		sign = -1 if kind == "Credit Note" else 1
+		for d in docs:
+			key = (kind, _id(d.get("sageId")))
+			sage[key] = round(sign * flt(d.get("exclusive")), 2)
+			numbers[key] = _s(d.get("documentNumber"))
+
+	sql = """SELECT invoice_type, sage_doc_id, MAX(invoice_no) AS invoice_no, SUM(amount_excl) AS total
+		FROM `tabSales History` WHERE source = %(src)s AND company = %(company)s AND {} GROUP BY invoice_type, sage_doc_id"""
+	params = {"src": SAGE_SOURCE, "company": company}
+	if window:
+		rows = frappe.db.sql(sql.format("posting_date BETWEEN %(start)s AND %(end)s"),
+			dict(params, start=window[0], end=window[1]), as_dict=True)
+	elif sage:
+		rows = frappe.db.sql(sql.format("sage_doc_id IN %(ids)s"), dict(params, ids=tuple({k[1] for k in sage})), as_dict=True)
+	else:
+		rows = []
+	held = {(r.invoice_type, r.sage_doc_id): r for r in rows if window or (r.invoice_type, r.sage_doc_id) in sage}
+
+	differ = sorted({numbers.get(k) or held[k].invoice_no for k in set(sage) | set(held)
+		if abs(sage.get(k, 0) - flt(held[k].total if k in held else 0)) >= 0.005})
+	return frappe._dict(
+		documents=len(sage),
+		sage_total=round(sum(v for k, v in sage.items() if k[0] != "Adjustment"), 2),
+		table_total=round(sum(flt(r.total) for k, r in held.items() if k[0] != "Adjustment"), 2),
+		differ=differ)
+
+
+def _record(kind, company, start, end, result=None, before=None, error=None):
+	if error:
+		frappe.log_error(title=f"Sales History: {kind} {company} {start}..{end}")
+		status, details = "Failed", str(error)[:1000]
+	elif result.differ:
+		status, details = "Out", ", ".join(result.differ)
+	elif before and before.differ:
+		status = "Repaired"
+		details = (f"Before the re-pull Sales History was out by {before.table_total - before.sage_total:,.2f} "
+			f"on: {', '.join(before.differ)}")
+	else:
+		status, details = "OK", ""
+	check = frappe.get_doc({"doctype": "Sales History Check", "kind": kind, "company": company,
+		"period_from": start, "period_to": end, "status": status, "details": details,
+		"documents": result.documents if result else 0, "sage_total": result.sage_total if result else 0,
+		"table_total": result.table_total if result else 0,
+		"difference": round(result.table_total - result.sage_total, 2) if result else 0,
+	}).insert(ignore_permissions=True)
+	frappe.db.commit()
+	return check
+
+
+def _email(checks):
+	bad = [c for c in checks if c.status != "OK"]
+	if not bad:
+		return
+	from frappe.utils.user import get_users_with_role
+
+	to = [u for u in get_users_with_role("System Manager") if u != "Administrator"]
+	items = "".join(f"<li>{c.kind} check, {c.company}, {c.period_from} to {c.period_to}: <b>{c.status}</b>"
+		f"{f', difference {c.difference:,.2f}' if c.status == 'Out' else ''}</li>" for c in bad)
+	frappe.sendmail(recipients=to, subject="Sales History: a check against Sage is not OK",
+		message=f"<p>Sales History was checked against Sage.</p><ul>{items}</ul>"
+		"<p>The documents involved are on the Sales History Check list.</p>")
+
+
+# ---- Sage stock and filling the rows ---------------------------------------------------------
+
+
+def _refresh_stock(company, apikey, creds, since):
+	"""Sage Stock for one entity: every item changed in Sage since `since` (a sale changes an
+	item). For this report only; ERPNext stock is not touched. A failure is logged and the
+	sales pull goes on: the rows keep last night's stock."""
+	params = {"apikey": apikey, "lastDate": str(since), "InclZeroOnHand": "true"}
+	stamp, user = now(), frappe.session.user
+	try:
+		for it in _pages("InventorySync/get-inventory-for-erpnext", params, creds):
+			sid = _id(it.get("custom_sage_selection_id"))
+			if sid:
+				frappe.db.sql("""INSERT INTO `tabSage Stock` (name, creation, modified, modified_by, owner, docstatus, idx,
+						company, sage_item_id, item_code, sage_category, average_cost)
+					VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, %s, %s, %s)
+					ON DUPLICATE KEY UPDATE item_code = VALUES(item_code), sage_category = VALUES(sage_category),
+						average_cost = VALUES(average_cost), modified = VALUES(modified)""",
+					(f"{company}-{sid}", stamp, stamp, user, user, company, sid, _s(it.get("item_code")),
+						_s(it.get("item_group")), flt(it.get("valuation_rate"))))
+		for it in _pages("InventorySync/get-inventory-qtyonhand-for-erpnext", params, creds):
+			frappe.db.sql("""UPDATE `tabSage Stock` SET qty_on_hand = %s, average_cost = %s, modified = %s
+				WHERE company = %s AND item_code = %s""",
+				(flt(it.get("quantityOnHand")), flt(it.get("averageCost")), stamp, company, _s(it.get("code"))))
+		frappe.db.commit()
+	except Exception:
+		frappe.db.rollback()
+		frappe.log_error(title=f"Sales History: Sage stock for {company}")
+
+
+def _month_end_stock(month_end):
+	"""Copy Sage Stock as it stands into Month End Stock (items with stock only). Safe to rerun."""
+	frappe.db.sql("""INSERT IGNORE INTO `tabMonth End Stock` (name, creation, modified, modified_by, owner, docstatus, idx,
+			month_end, company, item_code, sage_item_id, sage_category, qty_on_hand, average_cost)
+		SELECT CONCAT(%(d)s, '-', name), %(now)s, %(now)s, %(user)s, %(user)s, 0, 0,
+			%(d)s, company, item_code, sage_item_id, sage_category, qty_on_hand, average_cost
+		FROM `tabSage Stock` WHERE qty_on_hand != 0""", {"d": str(month_end), "now": now(), "user": frappe.session.user})
+	frappe.db.commit()
+
+
+def _stamp():
+	"""Fill every Sage row from the ERPNext item, Sage Stock and the customer list. Customers
+	not yet on the list are added to it, ready to be given a shop."""
+	frappe.db.sql("""UPDATE `tabSales History` sh JOIN `tabItem` i ON i.name = sh.item_code
+		SET sh.item_entity = IFNULL(i.custom_category, ''), sh.item_group = IFNULL(i.item_group, ''),
+			sh.sub_category = IFNULL(i.custom_sub_category, ''), sh.item_type = IFNULL(i.custom_type, ''),
+			sh.collection = IFNULL(i.custom_collection, ''), sh.design = IFNULL(i.custom_design, ''),
+			sh.colour = IFNULL(i.custom_colour, ''), sh.size = IFNULL(i.custom_size, ''),
+			sh.base_cloth = IFNULL(i.custom_base_cloth, ''), sh.item_condition = IFNULL(i.custom_condition, ''),
+			sh.item_height = IFNULL(i.custom_item_height, 0), sh.item_length = IFNULL(i.custom_item_length, 0),
+			sh.item_width = IFNULL(i.custom_item_width, 0), sh.item_created_date = i.custom_created_date,
+			sh.sculptor = IFNULL(i.custom_sculptor_c, ''), sh.thrower = IFNULL(i.custom_thrower_c, ''),
+			sh.painter = IFNULL(i.custom_painter_c, ''), sh.item_cost = IFNULL(i.custom_item_cost, 0)
+		WHERE sh.source = %s""", SAGE_SOURCE)
+	frappe.db.sql("""UPDATE `tabSales History` sh JOIN `tabSage Stock` ss ON ss.name = CONCAT(sh.company, '-', sh.sage_item_id)
+		SET sh.item_category = IFNULL(ss.sage_category, ''), sh.stock_on_hand = ss.qty_on_hand
+		WHERE sh.source = %s AND sh.sage_item_id != ''""", SAGE_SOURCE)
+	frappe.db.sql("""INSERT IGNORE INTO `tabReport Customer` (name, creation, modified, modified_by, owner, docstatus, idx,
+			customer_name, customer_category, company, active, inter_company)
+		SELECT customer, %(now)s, %(now)s, %(user)s, %(user)s, 0, 0, customer, MAX(customer_category), MIN(company), 1, 0
+		FROM `tabSales History` WHERE source = %(src)s AND customer != '' GROUP BY customer""",
+		{"now": now(), "user": frappe.session.user, "src": SAGE_SOURCE})
+	frappe.db.sql("""UPDATE `tabSales History` sh
+		LEFT JOIN `tabSales Invoice` si ON si.name = sh.sales_invoice
+		LEFT JOIN `tabReport Customer` rc ON rc.name = sh.customer
+		SET sh.store = COALESCE(NULLIF(si.pos_profile, ''), NULLIF(rc.shop, ''), ''),
+			sh.is_intercompany = IFNULL(rc.inter_company, 0),
+			sh.customer_category = IF(IFNULL(sh.customer_category, '') = '', IFNULL(rc.customer_category, ''), sh.customer_category)
+		WHERE sh.source = %s""", SAGE_SOURCE)
+	frappe.db.commit()
+
+
+def _id(v):
+	"""A Sage id as text; 0 or blank is no id."""
+	n = int(flt(v))
+	return str(n) if n else ""
+
+
+def _date(v):
+	return getdate(str(v)[:10]) if v else None
 
 
 # ---- loading the previous system's exports --------------------------------------------
@@ -309,140 +618,3 @@ def delete_source(source):
 	frappe.db.commit()
 	return {"deleted": n}
 
-
-# ---- pulling history straight from Sage (through Pharoh) ----------------------------------
-#
-# Russell, 2026-10-20: history is pulled from Sage, about six months a call, two years
-# back to start. One call per Sage company per window:
-#     pull_sage_invoices("Home", "2026-04-01", "2026-09-30")
-# It runs in the background, replaces any Sage-history rows already held for that
-# company and window (so a window can be pulled again safely), fetches invoices and
-# then credit notes, and stamps the rows from Report Item / Report Customer (falling
-# back to the customer category Sage sends). Credentials come from the site's Company
-# Sage Integration, exactly as the posting scripts use them.
-#
-# Pharoh endpoint (SageErpNextAPI, TaxInvoiceController.GetSalesHistoryForErpNext):
-#   POST https://pharoh.co.za/api/TaxInvoice/get-sales-history-for-erpnext
-#        ?apikey=..&fromDate=YYYY-MM-DD&toDate=YYYY-MM-DD&documentType=Invoice|CreditNote&skipQty=0
-#   body: {"loginName","loginPwd","useOAuth":false,"sessionToken":null,"provider":null}
-#   reply: {"totalResults": n, "returnedResults": m, "items": [
-#            {"sageId": 1, "documentNumber": "JSSA26758", "documentType": "Invoice",
-#             "date": "2026-09-30T00:00:00", "status": "...", "customerName": "Will+Will",
-#             "customerCategory": "National - Wholesale", "salesRep": "Leah Masoka",
-#             "lines": [{"itemCode": "CUSHCCA60V", "lineType": 0, "description": "...",
-#                        "quantity": 1, "exclusive": 1652.17, "tax": 247.83, "total": 1900.00,
-#                        "unitCost": 864.13}]}]}
-#   Amounts are positive on both document types; this side signs credit notes negative.
-#   lineType 1 = account line (freight, discounts): no item code, reported as a non-stock line.
-
-PHAROH_HISTORY_URL = "https://pharoh.co.za/api/TaxInvoice/get-sales-history-for-erpnext"
-SAGE_SOURCE = "Sage history"
-
-
-@frappe.whitelist()
-def pull_sage_invoices(company, from_date, to_date):
-	frappe.only_for("System Manager")
-	if not frappe.db.exists("Company Sage Integration", company):
-		frappe.throw(f"No Company Sage Integration named {company}.")
-	frappe.enqueue(
-		"nest_sales_history.api._pull_sage_invoices_job",
-		queue="long", timeout=7200,
-		company=company, from_date=str(from_date), to_date=str(to_date),
-	)
-	return {"queued": True, "company": company, "from_date": from_date, "to_date": to_date}
-
-
-def _pull_sage_invoices_job(company, from_date, to_date):
-	from frappe.utils import getdate, now
-
-	sage = frappe.get_doc("Company Sage Integration", company)
-	apikey = sage.get_password("api_key")
-	creds = {"loginName": sage.username, "loginPwd": sage.get_password("password"),
-		"useOAuth": False, "sessionToken": None, "provider": None}
-
-	# A window pulled again replaces what it pulled before.
-	frappe.db.delete("Sales History", {"source": SAGE_SOURCE, "company": company,
-		"posting_date": ["between", [from_date, to_date]]})
-	frappe.db.commit()
-
-	items = {d.name: d for d in frappe.get_all("Report Item", fields=["name", "item_name", "item_entity", "item_category", "collection", "design", "colour", "size", "base_cloth"])}
-	custs = {d.name: d.customer_category for d in frappe.get_all("Report Customer", fields=["name", "customer_category"])}
-	# Sage lines carry the item's Sage id (selectionId). ERPNext already holds that id against
-	# every item it synced from this Sage company, so the id is resolved here; Pharoh's own
-	# itemCode is used when it comes through.
-	sel_map = {str(d.selection_id).strip(): d.item_code for d in frappe.get_all("Sage Item Selection",
-		filters={"company": company}, fields=["selection_id", "item_code"]) if d.selection_id}
-	stamp, user = now(), frappe.session.user
-	fields = ["name", "owner", "creation", "modified", "modified_by", "docstatus", "idx",
-		"company", "store", "posting_date", "invoice_no", "invoice_type", "customer", "customer_category",
-		"sales_person", "source", "item_code", "item_name", "item_entity", "item_category", "collection",
-		"design", "colour", "size", "base_cloth", "qty", "amount_excl", "vat", "amount_incl", "cost"]
-
-	# Never hold a sale twice. A till sale rung up in ERPNext is posted to Sage with the
-	# ERPNext invoice number as its Reference, and ERPNext keeps the Sage document number
-	# it got back. A Sage document that matches either way is already in Sales History
-	# as a live ERPNext row, so the pull leaves it out.
-	known_sage_numbers = set()
-	for v in frappe.get_all("Sales Invoice", filters={"docstatus": 1, "custom_sage_document_number": ["is", "set"]}, pluck="custom_sage_document_number"):
-		for part in str(v).split(","):
-			if part.strip():
-				known_sage_numbers.add(part.strip())
-	erpnext_names = set(frappe.get_all("Sales Invoice", filters={"docstatus": 1}, pluck="name"))
-
-	docs = lines_done = already_in_erpnext = 0
-	for document_type in ("Invoice", "CreditNote"):
-		is_cn = document_type == "CreditNote"
-		sign = -1 if is_cn else 1
-		skip = 0
-		while True:
-			url = f"{PHAROH_HISTORY_URL}?apikey={apikey}&fromDate={from_date}&toDate={to_date}&documentType={document_type}&skipQty={skip}"
-			resp = make_post_request(url, json=creds, headers={"Content-Type": "application/json"}) or {}
-			page = resp.get("items") or []
-			if not page:
-				break
-			batch = []
-			for inv in page:
-				if str(inv.get("status") or "").strip().lower() == "draft":
-					continue
-				if _s(inv.get("documentNumber")) in known_sage_numbers or _s(inv.get("reference")) in erpnext_names:
-					already_in_erpnext += 1
-					continue
-				cust = _s(inv.get("customerName"))
-				cust_cat = custs.get(cust) or _s(inv.get("customerCategory"))
-				d = getdate(str(inv.get("date"))[:10])
-				for ln in inv.get("lines") or []:
-					code = _s(ln.get("itemCode")) or sel_map.get(str(ln.get("selectionId") or "").strip(), "")
-					it = items.get(code) or (_report_item_from_erpnext(code) if code else None)
-					qty = sign * abs(flt(ln.get("quantity")))
-					excl = sign * abs(flt(ln.get("exclusive")))
-					vat = sign * abs(flt(ln.get("tax")))
-					incl = sign * abs(flt(ln.get("total"))) if ln.get("total") is not None else round(excl + vat, 2)
-					batch.append([
-						frappe.generate_hash(length=10), user, stamp, stamp, user, 0, 0,
-						company, "", d, _s(inv.get("documentNumber")), "Credit Note" if is_cn else "Invoice",
-						cust, cust_cat, _s(inv.get("salesRep")), SAGE_SOURCE,
-						code, (it.get("item_name") if it else html.unescape(_s(ln.get("description")))), (it.get("item_entity") if it else company),
-						(it.get("item_category") if it else "Non-stock line"),
-						(it.get("collection") if it else ""), (it.get("design") if it else ""), (it.get("colour") if it else ""), (it.get("size") if it else ""), (it.get("base_cloth") if it else ""),
-						qty, excl, vat, incl, round(abs(flt(ln.get("unitCost"))) * qty, 2),
-					])
-				docs += 1
-			if batch:
-				frappe.db.bulk_insert("Sales History", fields=fields, values=batch)
-				frappe.db.commit()
-				lines_done += len(batch)
-			returned = int(resp.get("returnedResults") or len(page))
-			total = int(resp.get("totalResults") or 0)
-			skip += returned
-			if returned == 0 or (total and skip >= total):
-				break
-	frappe.log_error(message=f"{company} {from_date}..{to_date}: {docs} documents, {lines_done} lines into Sales History; {already_in_erpnext} left out because ERPNext already holds them.", title="Sales History: Sage pull finished")
-	return {"documents": docs, "lines": lines_done, "already_in_erpnext": already_in_erpnext}
-
-
-def _report_item_from_erpnext(code):
-	"""An item not on the Report Item list: take what the ERPNext Item knows, if it exists."""
-	if not code or not frappe.db.exists("Item", code):
-		return None
-	a = _item_attrs(code)
-	return frappe._dict(a)

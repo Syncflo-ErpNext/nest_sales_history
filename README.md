@@ -1,44 +1,45 @@
-# Nest Sales History
+# Nest Sales History (Ardmore)
 
-One flat table of sales lines for reporting, read by Frappe Insights. Requires `erpnext`.
+One flat table of sales lines for Ardmore's reporting, read by Frappe Insights. Requires
+`erpnext`. Ardmore only: the three Sage entities Home, Ceramics and Fashion are fixed in
+the code.
+
+## The rule
+
+Sage is the golden source. Every row comes from Sage, under the entity the document is
+booked in, so any period's sales per entity (invoices less credit notes, excl VAT) match
+Sage to the cent. How sales are captured in ERPNext and posted to Sage is not this app's
+business.
 
 ## What it holds
 
-**Sales History**: one row per invoice line.
-
-| Group | Fields |
-|---|---|
-| Where / when | company (the Sage entity the sale posted to), store, posting date, invoice no, type (Invoice / Credit Note) |
-| Who | customer, customer category, sales person |
-| What | item code, item name, item entity (the item's own entity), item category, collection, design, colour, size |
-| How much | qty, amount excl VAT, VAT, amount incl VAT, cost |
-| Provenance | source (ERPNext / Sage history / Spreadsheet), link to the ERPNext invoice and line |
-
-The reporting attributes are stored on the row as they were at the time, so a sold-out
-piece or a customer that was never in ERPNext still reports under the right category.
-
-**Report Item** and **Report Customer**: the category lists (product category,
-collection, design, colour, size; customer category). Loaded through Data Import from
-the previous system's lists, and used to stamp every new row. An item or customer not
-listed falls back to the ERPNext Item / Customer record.
+- **Sales History**: one row per Sage line, from 1 Oct 2025. Invoice-wide discounts and
+  rounding get their own line, so a document's rows add up to its Sage totals. Customer
+  adjustments are held but don't count as sales. Each row carries the Sage fields
+  (rep, reference, message, delivery address, analysis categories, customer fields, unit
+  price, discount, VAT %, Sage category, Sage stock on hand) and the ERPNext item's fields
+  (category, sub-category, type, group, collection, design, colour, size, fabric,
+  condition, dimensions, created date, sculptor, thrower, painter, item cost).
+- **Report Customer**: the customer list. Shop and inter-company are set here; new Sage
+  customers are added every night.
+- **Sage Stock**: each entity's items in Sage (category, qty on hand, average cost),
+  refreshed every night. For this report only.
+- **Month End Stock**: Sage Stock saved on the 1st of each month (items with stock).
+- **Sales History Check**: one row per entity per check: Sage's total, the table's
+  total, the difference, and the documents that differed.
 
 ## How rows get in
 
-- **Live**: every submitted Sales Invoice (sale or credit note) writes its lines in on
-  submit and removes them on cancel. `company` follows the Sage posting rule: all items
-  from one entity, that entity; more than one, Home.
-- **History from Sage** (the chosen route): `pull_sage_invoices(company, from_date, to_date)`
-  pulls one Sage company for one window through Pharoh, about six months a call, and
-  stamps the rows (`source` = Sage history). Pulling a window again replaces it. The
-  Pharoh endpoint contract is documented at the top of that section in `api.py`.
-- **History from spreadsheets** (fallback): `load_customers`, `load_items`, `load_sales`
-  read the previous system's exports uploaded as Files (`source` = Spreadsheet);
-  `delete_source("Spreadsheet")` removes such a load in one go.
-- `nest_sales_history.api.rebuild(from_date)` regenerates the ERPNext rows from the
-  submitted invoices; history rows are untouched.
+- `load_sage(from_date, to_date, company)`: the one-off load or a repair, by document
+  date, month by month. Replaces those months. System Manager only, runs in the background.
+- Nightly at 02:00: Sage stock, then every invoice and credit note captured in Sage since
+  the last good night (Sage's created date), plus adjustments by date. On the 1st: the
+  month-end stock and a full check of last month, which pulls any differing month again.
+- Every night all rows are refreshed from the ERPNext items, Sage Stock and the customer
+  list. Results go on Sales History Check; System Managers get an email when one is not OK.
 
-## Reports
+Pharoh endpoint: `TaxInvoice/get-sales-history-for-erpnext` (SageErpNextAPI), contract at
+the top of the Sage section in `api.py`.
 
-Built in Frappe Insights on the Sales History table: filters on company, store, date,
-customer category, item category, collection and customer, with click-through from
-category to customer to invoice lines.
+The previous system's spreadsheet loaders (`load_customers`, `load_items`, `load_sales`,
+`delete_source`) are kept for reference loads.
