@@ -424,13 +424,14 @@ def _month_end_stock(month_end):
 
 def _stamp():
 	"""Fill every Sage row from the ERPNext item, Sage Stock and the customer list. Customers
-	not yet on the list are added to it, ready to be given a shop."""
+	not yet on the list are added to it, ready to be given a shop. Base cloth is for fabric:
+	a ceramic piece has none (Russell, 10 Dec 2026)."""
 	frappe.db.sql("""UPDATE `tabSales History` sh JOIN `tabItem` i ON i.name = sh.item_code
 		SET sh.item_entity = IFNULL(i.custom_category, ''), sh.item_group = IFNULL(i.item_group, ''),
 			sh.sub_category = IFNULL(i.custom_sub_category, ''), sh.item_type = IFNULL(i.custom_type, ''),
 			sh.collection = IFNULL(i.custom_collection, ''), sh.design = IFNULL(i.custom_design, ''),
 			sh.colour = IFNULL(i.custom_colour, ''), sh.size = IFNULL(i.custom_size, ''),
-			sh.base_cloth = IFNULL(i.custom_base_cloth, ''), sh.item_condition = IFNULL(i.custom_condition, ''),
+			sh.base_cloth = IF(i.custom_category = 'Ceramics', '', IFNULL(i.custom_base_cloth, '')), sh.item_condition = IFNULL(i.custom_condition, ''),
 			sh.item_height = IFNULL(i.custom_item_height, 0), sh.item_length = IFNULL(i.custom_item_length, 0),
 			sh.item_width = IFNULL(i.custom_item_width, 0), sh.item_created_date = i.custom_created_date,
 			sh.sculptor = IFNULL(i.custom_sculptor_c, ''), sh.thrower = IFNULL(i.custom_thrower_c, ''),
