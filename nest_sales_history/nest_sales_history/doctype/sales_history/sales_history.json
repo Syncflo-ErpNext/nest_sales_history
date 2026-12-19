@@ -62,6 +62,8 @@
   "vat",
   "amount_incl",
   "cost",
+  "gp",
+  "gp_percent",
   "section_sage",
   "comments",
   "message",
@@ -411,6 +413,18 @@
    "description": "Sage's unit cost on the line times the quantity."
   },
   {
+   "fieldname": "gp",
+   "fieldtype": "Currency",
+   "label": "GP",
+   "description": "Amount Excl VAT less Cost."
+  },
+  {
+   "fieldname": "gp_percent",
+   "fieldtype": "Percent",
+   "label": "GP %",
+   "description": "GP as a share of Amount Excl VAT. 100% when Sage has no cost."
+  },
+  {
    "fieldname": "section_sage",
    "fieldtype": "Section Break",
    "label": "More from Sage",
@@ -514,7 +528,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-17 16:00:00.000000",
+ "modified": "2026-12-18 19:00:00.000000",
  "modified_by": "Administrator",
  "module": "Nest Sales History",
  "name": "Sales History",

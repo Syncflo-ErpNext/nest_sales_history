@@ -423,9 +423,9 @@ def _month_end_stock(month_end):
 
 
 def _stamp():
-	"""Fill every Sage row from the ERPNext item, Sage Stock and the customer list. Customers
-	not yet on the list are added to it, ready to be given a shop. Base cloth is for fabric:
-	a ceramic piece has none (Russell, 10 Dec 2026)."""
+	"""Fill every Sage row from the ERPNext item, Sage Stock and the customer list, and work
+	out its GP. Customers not yet on the list are added to it, ready to be given a shop. Base
+	cloth is for fabric: a ceramic piece has none (Russell, 10 Dec 2026)."""
 	frappe.db.sql("""UPDATE `tabSales History` sh JOIN `tabItem` i ON i.name = sh.item_code
 		SET sh.item_entity = IFNULL(i.custom_category, ''), sh.item_group = IFNULL(i.item_group, ''),
 			sh.sub_category = IFNULL(i.custom_sub_category, ''), sh.item_type = IFNULL(i.custom_type, ''),
@@ -452,6 +452,10 @@ def _stamp():
 			sh.is_intercompany = IFNULL(rc.inter_company, 0),
 			sh.customer_category = IF(IFNULL(sh.customer_category, '') = '', IFNULL(rc.customer_category, ''), sh.customer_category)
 		WHERE sh.source = %s""", SAGE_SOURCE)
+	# A line Sage holds no cost for is all profit (Russell, 17 Dec 2026).
+	frappe.db.sql("""UPDATE `tabSales History` SET gp = ROUND(amount_excl - cost, 2),
+			gp_percent = IF(amount_excl = 0, 0, ROUND((amount_excl - cost) / amount_excl * 100, 2))
+		WHERE source = %s""", SAGE_SOURCE)
 	frappe.db.commit()
 
 
